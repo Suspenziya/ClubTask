@@ -1,8 +1,9 @@
-import os, sqlite3, logging
+import os, sqlite3, logging, re
+from decimal import Decimal
 from datetime import datetime
 from zoneinfo import ZoneInfo
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, ForceReply
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 
 TZ = ZoneInfo(os.getenv('TZ', 'Asia/Chita'))
 OWNER = int(os.getenv('OWNER_ID', '0'))
@@ -10,7 +11,12 @@ DB = sqlite3.connect(os.getenv('DB_PATH', 'clubtask.sqlite3'))
 DB.execute('CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, chat INTEGER, topic INTEGER, at TEXT, body TEXT, sent TEXT DEFAULT "")')
 DB.execute('CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, chat INTEGER, message INTEGER, body TEXT, sent TEXT, answer TEXT, who TEXT, uid INTEGER, answered TEXT)')
 DB.execute('CREATE TABLE IF NOT EXISTS destination(singleton INTEGER PRIMARY KEY CHECK(singleton=1), chat INTEGER, topic INTEGER)')
+if 'cash' not in {r[1] for r in DB.execute('PRAGMA table_info(events)')}:
+    DB.execute('ALTER TABLE events ADD COLUMN cash TEXT')
+DB.execute('CREATE TABLE IF NOT EXISTS cash_prompts(chat INTEGER, message INTEGER, uid INTEGER, eid INTEGER, PRIMARY KEY(chat,message))')
 DB.commit()
+
+def is_cash(body): return bool(re.search(r'\bкасс\w*', body, re.I))
 
 def private_owner(u): return owner(u) and u.effective_chat.type == 'private'
 def destination(): return DB.execute('SELECT chat,topic FROM destination WHERE singleton=1').fetchone()
@@ -46,7 +52,7 @@ async def ident(u,c):
     await u.effective_message.reply_text(f'Ваш ID: {u.effective_user.id}')
 async def help_cmd(u,c):
     if private_owner(u):
-        await u.effective_message.reply_text('ClubTask v1.1\n/bind — один раз в нужной теме группы\n/add 18:00 Проверить чистоту\n/list — расписание\n/edit ID 18:00 Новый текст\n/del ID — удалить задание\n/test — тест в привязанной теме\n/history — последние ответы')
+        await u.effective_message.reply_text('ClubTask v1.2\n/bind — один раз в нужной теме группы\n/add 18:00 Проверить чистоту\n/list — расписание\n/edit ID 18:00 Новый текст\n/del ID — удалить задание\n/test — тест в привязанной теме (/test cash — касса)\n/history — последние ответы')
 async def add(u,c):
     if not private_owner(u): return
     m=u.effective_message
@@ -71,14 +77,14 @@ async def delete(u,c):
     DB.execute('DELETE FROM tasks WHERE id=?',(n,)); DB.commit(); await u.effective_message.reply_text('Удалено из расписания.')
 async def send(bot,chat,topic,body):
     sent=stamp(); cur=DB.execute('INSERT INTO events(chat,body,sent) VALUES(?,?,?)',(chat,body,sent)); eid=cur.lastrowid; DB.commit()
-    kb=InlineKeyboardMarkup([[InlineKeyboardButton('✅ Выполнено',callback_data=f'y:{eid}'),InlineKeyboardButton('❌ Не выполнено',callback_data=f'n:{eid}')]])
+    kb=InlineKeyboardMarkup([[InlineKeyboardButton('💰 Ввести сумму' if is_cash(body) else '✅ Выполнено',callback_data=f'{"c" if is_cash(body) else "y"}:{eid}'),InlineKeyboardButton('❌ Не выполнено',callback_data=f'n:{eid}')]])
     msg=await bot.send_message(chat_id=chat,message_thread_id=topic,text=f'📋 {body}\n\nОтправлено: {sent} (Чита)',reply_markup=kb)
     DB.execute('UPDATE events SET message=? WHERE id=?',(msg.message_id,eid)); DB.commit()
 async def test(u,c):
     if not private_owner(u): return
     dest=destination()
     if not dest: return await u.effective_message.reply_text('Сначала /bind в нужной теме группы.')
-    await send(c.bot,*dest,'Тестовое задание')
+    await send(c.bot,*dest,'Тест: пересчитать кассу' if c.args == ['cash'] else 'Тестовое задание')
     await u.effective_message.reply_text('Тест отправлен.')
 async def tick(c):
     if not destination(): return
@@ -93,21 +99,49 @@ async def answer(u,c):
     row=DB.execute('SELECT chat,message,body,sent,answer FROM events WHERE id=?',(eid,)).fetchone()
     if not row or not q.message or row[:2]!=(q.message.chat_id,q.message.message_id): return await q.answer('Задание не найдено')
     if row[4]: return await q.answer('Ответ уже записан')
+    if action=='c' or (action=='y' and is_cash(row[2])):
+        await q.answer('Ответьте на сообщение бота с суммой')
+        prompt=await q.message.reply_text(f'{q.from_user.full_name}, ответьте именно на это сообщение суммой наличных в рублях (например 15750 или 15750,50).', reply_markup=ForceReply(selective=False), reply_to_message_id=q.message.message_id)
+        DB.execute('INSERT INTO cash_prompts VALUES(?,?,?,?)',(prompt.chat_id,prompt.message_id,q.from_user.id,eid)); DB.commit()
+        return
     person=q.from_user; who=person.full_name+(f' (@{person.username})' if person.username else ''); when=stamp(); status='✅ Выполнено' if action=='y' else '❌ Не выполнено'
     DB.execute('UPDATE events SET answer=?,who=?,uid=?,answered=? WHERE id=?',(status,who,person.id,when,eid)); DB.commit()
     await q.answer('Ответ сохранён')
     await q.edit_message_text(f'📋 {row[2]}\n\nОтправлено: {row[3]} (Чита)\n{status}\nОтветил: {who}\nВремя нажатия: {when} (Чита)')
+async def cash_reply(u,c):
+    m=u.effective_message
+    if not m.reply_to_message or not u.effective_user: return
+    prompt=DB.execute('SELECT uid,eid FROM cash_prompts WHERE chat=? AND message=?',(m.chat_id,m.reply_to_message.message_id)).fetchone()
+    if not prompt or prompt[0]!=u.effective_user.id: return
+    eid=prompt[1]
+    row=DB.execute('SELECT chat,message,body,sent,answer FROM events WHERE id=?',(eid,)).fetchone()
+    if not row or row[4]: return await m.reply_text('Задание уже закрыто или не найдено.')
+    raw=m.text.strip().replace(' ','').replace('\u00a0','').replace(',', '.')
+    if not re.fullmatch(r'[0-9]{1,10}(?:\.[0-9]{1,2})?',raw):
+        return await m.reply_text('Некорректная сумма. Ответьте на исходный запрос бота числом, например 15750,50.')
+    amount=f'{Decimal(raw):,.2f}'.replace(',', ' ').replace('.', ',')
+    person=u.effective_user; who=person.full_name+(f' (@{person.username})' if person.username else ''); when=stamp()
+    cur=DB.execute('UPDATE events SET answer=?,who=?,uid=?,answered=?,cash=? WHERE id=? AND answer IS NULL',('✅ Выполнено',who,person.id,when,amount,eid)); DB.commit()
+    if not cur.rowcount: return await m.reply_text('Ответ уже записан.')
+    try:
+        await c.bot.edit_message_text(chat_id=row[0],message_id=row[1],text=f'📋 {row[2]}\n\nОтправлено: {row[3]} (Чита)\n✅ Выполнено\nНаличные в кассе: {amount} ₽\nОтветил: {who}\nВремя ответа: {when} (Чита)')
+    except Exception:
+        logging.exception('Не удалось обновить сообщение кассы')
+        await m.reply_text(f'Сумма сохранена: {amount} ₽. Не удалось обновить исходное сообщение.')
+    DB.execute('DELETE FROM cash_prompts WHERE eid=?',(eid,)); DB.commit()
+
 async def history(u,c):
     if not owner(u) or u.effective_chat.type!='private': return
-    rows=DB.execute('SELECT body,answer,who,answered FROM events WHERE answer IS NOT NULL ORDER BY id DESC LIMIT 10').fetchall()
-    for b,a,w,t in rows: await u.effective_message.reply_text(f'{b}\n{a}\n{w}\n{t}')
+    rows=DB.execute('SELECT body,answer,who,answered,cash FROM events WHERE answer IS NOT NULL ORDER BY id DESC LIMIT 10').fetchall()
+    for b,a,w,t,cash in rows: await u.effective_message.reply_text(f'{b}\n{a}\n{w}\n{t}'+(f'\nНаличные: {cash} ₽' if cash is not None else ''))
     if not rows: await u.effective_message.reply_text('Ответов пока нет.')
 def main():
     token=os.getenv('BOT_TOKEN') or os.getenv('TOKEN')
     if not token: raise RuntimeError('Set BOT_TOKEN in hosting environment')
     app=Application.builder().token(token).build()
     for name,fn in [('bind',bind),('edit',edit),('start',start),('id',ident),('help',help_cmd),('add',add),('list',listing),('del',delete),('test',test),('history',history)]: app.add_handler(CommandHandler(name,fn))
-    app.add_handler(CallbackQueryHandler(answer,pattern=r'^[yn]:\d+$'))
+    app.add_handler(CallbackQueryHandler(answer,pattern=r'^[ync]:\d+$'))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.REPLY, cash_reply))
     app.job_queue.run_repeating(tick,interval=10,first=1)
     app.run_polling()
 if __name__=='__main__': main()
