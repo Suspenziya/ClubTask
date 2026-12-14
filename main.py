@@ -52,7 +52,7 @@ async def ident(u,c):
     await u.effective_message.reply_text(f'Ваш ID: {u.effective_user.id}')
 async def help_cmd(u,c):
     if private_owner(u):
-        await u.effective_message.reply_text('ClubTask v1.2\n/bind — один раз в нужной теме группы\n/add 18:00 Проверить чистоту\n/list — расписание\n/edit ID 18:00 Новый текст\n/del ID — удалить задание\n/test — тест в привязанной теме (/test cash — касса)\n/history — последние ответы')
+        await u.effective_message.reply_text('ClubTask v1.2.1\n/bind — один раз в нужной теме группы\n/add 18:00 Проверить чистоту\n/list — расписание\n/edit ID 18:00 Новый текст\n/del ID — удалить задание\n/test — тест в привязанной теме (/test cash — касса)\n/history — последние ответы')
 async def add(u,c):
     if not private_owner(u): return
     m=u.effective_message
@@ -124,10 +124,14 @@ async def cash_reply(u,c):
     cur=DB.execute('UPDATE events SET answer=?,who=?,uid=?,answered=?,cash=? WHERE id=? AND answer IS NULL',('✅ Выполнено',who,person.id,when,amount,eid)); DB.commit()
     if not cur.rowcount: return await m.reply_text('Ответ уже записан.')
     try:
-        await c.bot.edit_message_text(chat_id=row[0],message_id=row[1],text=f'📋 {row[2]}\n\nОтправлено: {row[3]} (Чита)\n✅ Выполнено\nНаличные в кассе: {amount} ₽\nОтветил: {who}\nВремя ответа: {when} (Чита)')
+        await c.bot.edit_message_text(chat_id=row[0],message_id=row[1],reply_markup=None,text=f'📋 {row[2]}\n\nОтправлено: {row[3]} (Чита)\n✅ Выполнено\nНаличные в кассе: {amount} ₽\nОтветил: {who}\nВремя ответа: {when} (Чита)')
     except Exception:
-        logging.exception('Не удалось обновить сообщение кассы')
-        await m.reply_text(f'Сумма сохранена: {amount} ₽. Не удалось обновить исходное сообщение.')
+        logging.exception('Не удалось обновить сообщение кассы: chat=%s message=%s', row[0], row[1])
+        try:
+            await c.bot.edit_message_reply_markup(chat_id=row[0], message_id=row[1], reply_markup=None)
+        except Exception:
+            logging.exception('Не удалось убрать кнопки кассы')
+        await m.reply_text(f'📋 {row[2]}\n✅ Выполнено\nНаличные в кассе: {amount} ₽\nОтветил: {who}\nВремя ответа: {when} (Чита)')
     DB.execute('DELETE FROM cash_prompts WHERE eid=?',(eid,)); DB.commit()
 
 async def history(u,c):
