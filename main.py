@@ -52,7 +52,7 @@ async def ident(u,c):
     await u.effective_message.reply_text(f'Ваш ID: {u.effective_user.id}')
 async def help_cmd(u,c):
     if private_owner(u):
-        await u.effective_message.reply_text('ClubTask v1.2.1\n/bind — один раз в нужной теме группы\n/add 18:00 Проверить чистоту\n/list — расписание\n/edit ID 18:00 Новый текст\n/del ID — удалить задание\n/test — тест в привязанной теме (/test cash — касса)\n/history — последние ответы')
+        await u.effective_message.reply_text('ClubTask v1.2.2\n/bind — один раз в нужной теме группы\n/add 18:00 Проверить чистоту\n/list — расписание\n/edit ID 18:00 Новый текст\n/del ID — удалить задание\n/test — тест в привязанной теме (/test cash — касса)\n/history — последние ответы')
 async def add(u,c):
     if not private_owner(u): return
     m=u.effective_message
@@ -132,7 +132,15 @@ async def cash_reply(u,c):
         except Exception:
             logging.exception('Не удалось убрать кнопки кассы')
         await m.reply_text(f'📋 {row[2]}\n✅ Выполнено\nНаличные в кассе: {amount} ₽\nОтветил: {who}\nВремя ответа: {when} (Чита)')
+    prompts=DB.execute('SELECT chat,message FROM cash_prompts WHERE eid=?',(eid,)).fetchall()
     DB.execute('DELETE FROM cash_prompts WHERE eid=?',(eid,)); DB.commit()
+    # Clean up only after the result has been displayed successfully.
+    for chat_id,message_id in [(m.chat_id,m.message_id), *prompts]:
+        try:
+            await c.bot.delete_message(chat_id=chat_id,message_id=message_id)
+        except Exception as exc:
+            logging.warning('Не удалось удалить вспомогательное сообщение %s: %s',message_id, type(exc).__name__)
+
 
 async def history(u,c):
     if not owner(u) or u.effective_chat.type!='private': return
